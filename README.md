@@ -1,24 +1,22 @@
 # PixelDancer Power Helper
 
-Free companion app for **[PixelDancer](https://murygin.app/apps/pixeldancer/)**
-that enables closed-lid sleep prevention — keeping a MacBook awake with the
-lid closed, even on battery and with no external display.
+> [!IMPORTANT]
+> This project is archived and gets no more updates. **[PixelDancer](https://murygin.app/apps/pixeldancer/)** 2.0
+> keeps a MacBook awake with the lid closed by itself and does not use this helper.
+>
+> If you have the helper installed, open it and click **Uninstall**, then move it to the Trash.
 
-> This helper will be superseded by the PixelDancer edition on GitHub, which
-> includes the same background service. Version 1.0.11 is planned as the last
-> release of the separate helper.
+It was a free companion app for test builds of PixelDancer 2.0. It kept a
+MacBook awake with the lid closed, even on battery and with no external
+display.
 
-## Why a separate app?
+## Why it was a separate app
 
-PixelDancer is distributed through the Mac App Store and runs in a sandbox.
-Apple's sandbox prevents the app from invoking `pmset disablesleep`, the only
-mechanism that reliably overrides macOS's closed-lid sleep on Apple Silicon.
-
-This helper is distributed outside the App Store (Developer ID notarized) so
-it can install a small privileged background service (a launchd daemon)
-running as root. When PixelDancer's Agent Mode starts, it asks the daemon
-over an XPC connection to flip the pmset flag. When the session ends, the
-daemon flips it back.
+It used `pmset disablesleep`, which needs root, and an app from the Mac App
+Store may not run anything as root. So the helper installed a small background
+service (a launchd daemon) outside the App Store. When PixelDancer's Agent Mode
+started, it asked the daemon over an XPC connection to turn the flag on. When
+the session ended, the daemon turned it off.
 
 The flag would otherwise survive a quit, a crash and a reboot. So the daemon
 also flips it back when PixelDancer's connection closes, when the service is
@@ -32,16 +30,10 @@ window or run:
 sudo pmset -a disablesleep 0
 ```
 
-Same architecture as Amphetamine + Amphetamine Enhancer, Macchiato, and
-AlDente Pro.
-
 ## Download
 
-Latest signed and notarized DMG: see the **[Releases](../../releases)** page.
-
-After installing, return to PixelDancer — Agent Mode picks up the helper
-automatically and the "Power Helper installed" green banner appears in
-Settings.
+The old versions stay on the **[Releases](../../releases)** page. The last one
+is 1.0.10. The changes made after it are in the code only.
 
 ## What the daemon actually does
 
