@@ -22,17 +22,20 @@ on:
     tags:
       - 'v*'
 
-permissions:
-  contents: write   # required to create the GitHub Release
+permissions: {}
 
 jobs:
   release:
+    permissions:
+      contents: write   # required to create the GitHub Release
     runs-on: macos-15
     timeout-minutes: 30
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Sanity-check tag matches Info.plist
         run: |
@@ -153,11 +156,18 @@ jobs:
       - name: Gatekeeper sanity check
         run: spctl --assess --type install -vv build/PixelDancerPowerHelper.dmg
 
+      - name: Delete signing keychain
+        if: always()
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+          if [ -f "$KEYCHAIN_PATH" ]; then security delete-keychain "$KEYCHAIN_PATH"; fi
+          rm -f "$RUNNER_TEMP/cert.p12"
+
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: PixelDancer Power Helper ${{ github.ref_name }}
-          files: build/PixelDancerPowerHelper.dmg
-          generate_release_notes: true
-          fail_on_unmatched_files: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" build/PixelDancerPowerHelper.dmg \
+            --verify-tag \
+            --title "PixelDancer Power Helper $GITHUB_REF_NAME" \
+            --generate-notes
