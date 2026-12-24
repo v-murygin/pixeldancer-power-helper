@@ -4,6 +4,10 @@ Free companion app for **[PixelDancer](https://murygin.app/apps/pixeldancer/)**
 that enables closed-lid sleep prevention — keeping a MacBook awake with the
 lid closed, even on battery and with no external display.
 
+> This helper will be superseded by the PixelDancer edition on GitHub, which
+> includes the same background service. Version 1.0.11 is planned as the last
+> release of the separate helper.
+
 ## Why a separate app?
 
 PixelDancer is distributed through the Mac App Store and runs in a sandbox.
@@ -15,6 +19,18 @@ it can install a small privileged background service (a launchd daemon)
 running as root. When PixelDancer's Agent Mode starts, it asks the daemon
 over an XPC connection to flip the pmset flag. When the session ends, the
 daemon flips it back.
+
+The flag would otherwise survive a quit, a crash and a reboot. So the daemon
+also flips it back when PixelDancer's connection closes, when the service is
+stopped, at its next start after a crash, and at 5 percent battery. A value
+you set yourself with `pmset` before a session is left alone.
+
+To restore normal sleep by hand, press **Restore Normal Sleep** in the helper
+window or run:
+
+```bash
+sudo pmset -a disablesleep 0
+```
 
 Same architecture as Amphetamine + Amphetamine Enhancer, Macchiato, and
 AlDente Pro.
@@ -36,9 +52,17 @@ Two operations, hardcoded, nothing else:
 /usr/bin/pmset -a disablesleep 0   # when Agent Mode ends
 ```
 
-No network access. No file system writes outside the macOS log directory.
-No telemetry. Only PixelDancer can talk to it (Mach service, sandboxed
-caller).
+It also reads `pmset -g` and the battery level. The daemon has no network
+access and no telemetry. (The helper window asks GitHub for new versions.) It
+writes its log in `/var/log` and, while the flag is on, one empty marker file
+in `/var/db`.
+
+The daemon checks the code signature of every caller and accepts only
+PixelDancer (`com.vm.PixelDancer`, from the Mac App Store or signed by the
+developer's team) and this helper app. The exact rule is in
+[`Shared/CodeRequirement.swift`](Shared/CodeRequirement.swift). Up to version
+1.0.10 there was no such check, and any program on the Mac could switch the
+flag.
 
 ## Project layout
 
@@ -46,13 +70,22 @@ caller).
 .
 ├── Package.swift                            — Swift Package definition
 ├── Shared/
+│   ├── CodeRequirement.swift                — Accepted callers and updates
 │   └── PowerHelperProtocol.swift            — XPC interface
 ├── Sources/
 │   ├── PowerHelperApp/                      — User-facing installer GUI (SwiftUI)
 │   │   ├── PowerHelperApp.swift
-│   │   └── ContentView.swift
+│   │   ├── ContentView.swift
+│   │   ├── DaemonClient.swift               — XPC calls to the daemon
+│   │   └── Update*.swift                    — Update check and installer
 │   └── PowerHelperDaemon/                   — Privileged background service
-│       └── main.swift
+│       ├── main.swift
+│       ├── PowerHelperService.swift         — XPC side, one object per client
+│       ├── SleepOverride.swift              — Lifetime of the pmset flag
+│       ├── SleepLeases.swift                — Which clients hold it
+│       ├── PowerSource.swift                — Battery rule
+│       └── Pmset.swift
+├── Tests/                                   — `swift test`, needs no root
 ├── Bundle/
 │   ├── Info.plist                           — App bundle metadata
 │   └── LaunchDaemons/
@@ -152,7 +185,7 @@ The `gh` CLI can set them in one go:
 ```bash
 gh secret set DEVELOPER_ID_CERT_P12 < <(base64 -i dev-id.p12)
 gh secret set DEVELOPER_ID_CERT_PASSWORD     # prompts for the value
-gh secret set APPLE_ID --body "vl.murygin@gmail.com"
+gh secret set APPLE_ID                       # prompts for the value
 gh secret set APPLE_TEAM_ID --body "S5W3985ZD8"
 gh secret set APPLE_APP_PASSWORD             # prompts for the value
 ```
@@ -169,9 +202,9 @@ read the steps inside `release.yml` — it's a literal translation.
 
 | Method                          | Purpose                                       |
 | ------------------------------- | --------------------------------------------- |
-| `ping(reply:)`                  | Heartbeat. Returns protocol version + name    |
-| `enableSleepOverride(reply:)`   | `pmset -a disablesleep 1`                     |
-| `disableSleepOverride(reply:)`  | `pmset -a disablesleep 0`                     |
+| `ping(reply:)`                  | Heartbeat. Returns protocol version + name with build |
+| `enableSleepOverride(reply:)`   | `pmset -a disablesleep 1`, for as long as the connection lives |
+| `disableSleepOverride(reply:)`  | `pmset -a disablesleep 0`, once no other client needs it |
 | `currentStatus(reply:)`         | Reads `pmset -g`, returns enabled flag + raw  |
 
 Mach service: `com.vm.PixelDancerPowerHelper.daemon`
@@ -185,6 +218,9 @@ Mach service: `com.vm.PixelDancerPowerHelper.daemon`
    daemon on (may ask for admin password)
 5. Close the helper — daemon stays in the background
 6. Open PixelDancer; Agent Mode now keeps the Mac awake with the lid closed
+
+To remove it, press **Uninstall** in the helper window before you move the app
+to the Trash. It restores normal sleep first.
 
 ## License
 
