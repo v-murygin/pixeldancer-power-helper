@@ -11,133 +11,42 @@
 //
 
 import Foundation
-import os.log
+import IOKit.ps
+import notify
 import PowerHelperShared
 
-let logger = Logger(subsystem: "com.vm.PixelDancerPowerHelper.daemon", category: "main")
+// /var/db survives a reboot, as `disablesleep` does, and only root can write there.
+let sleepOverride = SleepOverride(
+    marker: URL(fileURLWithPath: "/var/db/\(kPixelDancerPowerHelperMachServiceName).sleep-override")
+)
+sleepOverride.recoverFromCrash()
 
-// MARK: - Service implementation
+// The signal and power handlers run off the main thread: Process.waitUntilExit
+// spins the run loop there, and a nested handler would wait on the lock forever.
+signal(SIGTERM, SIG_IGN)
+let terminationSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+terminationSource.setEventHandler { sleepOverride.shutDown() }
+terminationSource.resume()
 
-final class PowerHelperService: NSObject, PowerHelperProtocol {
-
-    func ping(reply: @escaping (Int, String) -> Void) {
-        logger.info("ping()")
-        reply(kPixelDancerPowerHelperProtocolVersion, "PixelDancerPowerHelperDaemon")
-    }
-
-    func enableSleepOverride(reply: @escaping (Bool, String?) -> Void) {
-        logger.info("enableSleepOverride()")
-        runPmset(args: ["-a", "disablesleep", "1"], reply: reply)
-    }
-
-    func disableSleepOverride(reply: @escaping (Bool, String?) -> Void) {
-        logger.info("disableSleepOverride()")
-        runPmset(args: ["-a", "disablesleep", "0"], reply: reply)
-    }
-
-    func currentStatus(reply: @escaping (Bool, String) -> Void) {
-        logger.info("currentStatus()")
-        let output = runPmsetCapture(args: ["-g"]) ?? ""
-        // Parse "SleepDisabled  1" / "SleepDisabled  0" from `pmset -g`.
-        var enabled = false
-        var snippet = ""
-        for line in output.split(whereSeparator: { $0 == "\n" }) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.lowercased().contains("sleepdisabled") {
-                snippet = trimmed
-                let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
-                if let last = parts.last, last == "1" { enabled = true }
-                break
-            }
-        }
-        reply(enabled, snippet)
-    }
-
-    // MARK: - Process execution
-
-    /// We deliberately invoke `/usr/bin/pmset` by full path with explicit
-    /// args — no shell, no env injection. Reduces attack surface from a
-    /// hypothetical compromised client that might try to smuggle commands.
-    private func runPmset(args: [String], reply: @escaping (Bool, String?) -> Void) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-        process.arguments = args
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            logger.error("pmset run failed: \(String(describing: error))")
-            reply(false, "Failed to execute /usr/bin/pmset: \(error.localizedDescription)")
-            return
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: data, encoding: .utf8) ?? ""
-        if process.terminationStatus == 0 {
-            logger.info("pmset \(args.joined(separator: " ")) ok")
-            reply(true, output.isEmpty ? nil : output)
-        } else {
-            logger.error("pmset exit \(process.terminationStatus): \(output)")
-            reply(false, "pmset exited \(process.terminationStatus): \(output)")
-        }
-    }
-
-    private func runPmsetCapture(args: [String]) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-        process.arguments = args
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            return nil
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8)
-    }
+var powerSourceToken: Int32 = 0
+notify_register_dispatch(kIOPSNotifyAnyPowerSource, &powerSourceToken, .global()) { _ in
+    sleepOverride.powerSourceChanged()
 }
 
-// MARK: - XPC listener
+// Read once at start: after an update the Info.plist on disk is newer than this process.
+let daemonName = pixelDancerPowerHelperDaemonName(
+    build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+)
 
-/// `NSXPCListenerDelegate` implementation that pins the exported
-/// interface and accepts incoming connections. The daemon trusts any
-/// caller that can reach its Mach service — macOS already gates Mach
-/// service lookup by application requirements on Sequoia 15+, so we
-/// don't need additional client validation at this layer.
-final class XPCListenerDelegate: NSObject, NSXPCListenerDelegate {
-
-    private let service = PowerHelperService()
-
-    func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
-        logger.info("incoming XPC connection")
-        newConnection.exportedInterface = NSXPCInterface(with: PowerHelperProtocol.self)
-        newConnection.exportedObject = service
-        newConnection.invalidationHandler = {
-            logger.info("XPC connection invalidated")
-        }
-        newConnection.interruptionHandler = {
-            logger.info("XPC connection interrupted")
-        }
-        newConnection.resume()
-        return true
-    }
+let delegate = XPCListenerDelegate {
+    PowerHelperService(sleepOverride: sleepOverride, daemonName: daemonName)
 }
-
-// MARK: - Main
-
-logger.info("PixelDancerPowerHelperDaemon starting (protocol v\(kPixelDancerPowerHelperProtocolVersion))")
-
-let delegate = XPCListenerDelegate()
 let listener = NSXPCListener(machServiceName: kPixelDancerPowerHelperMachServiceName)
+listener.setConnectionCodeSigningRequirement(CodeRequirement.daemonCallers)
 listener.delegate = delegate
 listener.resume()
 
-logger.info("Listening on Mach service: \(kPixelDancerPowerHelperMachServiceName)")
+logger.info("\(daemonName, privacy: .public) listening on \(kPixelDancerPowerHelperMachServiceName, privacy: .public)")
 
 // Park the daemon main thread. launchd keeps the process alive; the XPC
 // listener handles all real work on its own queues.
