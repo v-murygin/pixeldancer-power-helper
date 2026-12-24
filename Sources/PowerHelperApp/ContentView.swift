@@ -10,15 +10,19 @@ import PowerHelperShared
 struct ContentView: View {
 
     @State private var status: SMAppService.Status = .notRegistered
-    @State private var daemonReachable: Bool = false
-    @State private var daemonProtocolVersion: Int?
+    @State private var daemonStatus: DaemonClient.Status?
+    @State private var mayReplaceDaemon = true
+    @State private var confirmsForcedUninstall = false
     @State private var lastError: String?
     @State private var statusRefreshTask: Task<Void, Never>?
-    @State private var pingConnection: NSXPCConnection?
     @State private var updateChecker = UpdateChecker()
     @State private var updateInstaller = UpdateInstaller()
 
     private let daemonService = SMAppService.daemon(plistName: kPixelDancerPowerHelperDaemonPlistName)
+
+    private static let restoreSleepCommand = "sudo pmset -a disablesleep 0"
+
+    private var daemonReachable: Bool { daemonStatus != nil }
 
     /// Three-step progress: Installed (SMAppService registered) → Approved
     /// (user toggled the Login Item) → Running (XPC ping succeeded).
@@ -54,13 +58,16 @@ struct ContentView: View {
         }
         .padding(28)
         .frame(width: 540)
-        .onAppear {
-            refreshStatus()
-            startPolling()
-        }
+        .onAppear { startPolling() }
         .onDisappear { statusRefreshTask?.cancel() }
         .task {
             await updateChecker.checkForUpdate()
+        }
+        .alert("Couldn't confirm that normal sleep is restored", isPresented: $confirmsForcedUninstall) {
+            Button("Uninstall Anyway", role: .destructive) { uninstallAnyway() }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("The helper service didn't answer. If the Mac stays awake with the lid closed after uninstalling, run this command in Terminal:\n\n\(Self.restoreSleepCommand)")
         }
     }
 
@@ -167,7 +174,7 @@ struct ContentView: View {
     }
 
     private var statusBackgroundColor: Color {
-        if daemonReachable { return .green }
+        if let daemonStatus { return daemonStatus.isSleepDisabled ? .orange : .green }
         switch status {
         case .enabled: return .blue
         case .requiresApproval: return .orange
@@ -178,8 +185,10 @@ struct ContentView: View {
     }
 
     private var statusHeadline: String {
-        if daemonReachable {
-            return String(localized: "Helper is running")
+        if let daemonStatus {
+            return daemonStatus.isSleepDisabled
+                ? String(localized: "Sleep is turned off now")
+                : String(localized: "Helper is running")
         }
         switch status {
         case .enabled:
@@ -196,8 +205,10 @@ struct ContentView: View {
     }
 
     private var statusDetail: String {
-        if daemonReachable, let v = daemonProtocolVersion {
-            return String(localized: "Closed-lid sleep prevention is active. Protocol v\(v).")
+        if let daemonStatus {
+            return daemonStatus.isSleepDisabled
+                ? String(localized: "The Mac stays awake even with the lid closed. If no PixelDancer Agent session is running, restore normal sleep.")
+                : String(localized: "Ready. PixelDancer turns closed-lid sleep prevention on during Agent sessions. Protocol v\(daemonStatus.protocolVersion).")
         }
         switch status {
         case .requiresApproval:
@@ -219,9 +230,14 @@ struct ContentView: View {
     private var primaryActions: some View {
         HStack(spacing: 10) {
             Spacer()
+            if daemonStatus?.isSleepDisabled == true {
+                Button("Restore Normal Sleep") { restoreNormalSleep() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+            }
             primaryActionButton
             Button {
-                refreshStatus()
+                Task { await refreshStatus() }
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
@@ -365,6 +381,7 @@ struct ContentView: View {
             Text(message)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(10)
@@ -396,26 +413,49 @@ struct ContentView: View {
 
     // MARK: - Status / actions wiring
 
-    private func refreshStatus() {
+    private func refreshStatus() async {
         status = daemonService.status
-        pingDaemon()
+        daemonStatus = await DaemonClient.status()
+        await replaceStaleDaemon()
     }
 
     private func startPolling() {
         statusRefreshTask?.cancel()
         statusRefreshTask = Task {
             while !Task.isCancelled {
+                await refreshStatus()
                 try? await Task.sleep(for: .seconds(2))
-                await MainActor.run { refreshStatus() }
             }
         }
+    }
+
+    /// After an update launchd keeps the old daemon running until the service
+    /// is registered again. That stops the daemon, so it waits until the
+    /// override is off. Tried once per launch, and only from the installed
+    /// copy: registering from a mounted DMG would tie the service to the DMG.
+    private func replaceStaleDaemon() async {
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        guard mayReplaceDaemon,
+              let daemonStatus, !daemonStatus.isSleepDisabled,
+              daemonStatus.name != pixelDancerPowerHelperDaemonName(build: build),
+              Bundle.main.bundlePath == UpdateInstaller.installedAppPath
+        else { return }
+
+        mayReplaceDaemon = false
+        do {
+            try await daemonService.unregister()
+            try daemonService.register()
+        } catch {
+            lastError = "Updating the helper service failed: \(error.localizedDescription)"
+        }
+        status = daemonService.status
     }
 
     private func install() {
         lastError = nil
         do {
             try daemonService.register()
-            refreshStatus()
+            Task { await refreshStatus() }
             if daemonService.status == .requiresApproval {
                 SMAppService.openSystemSettingsLoginItems()
             }
@@ -424,41 +464,45 @@ struct ContentView: View {
         }
     }
 
-    private func uninstall() {
+    private func restoreNormalSleep() {
         lastError = nil
-        do {
-            try daemonService.unregister()
-            refreshStatus()
-        } catch {
-            lastError = "Uninstall failed: \(error.localizedDescription)"
+        Task {
+            if await !DaemonClient.restoreNormalSleep() {
+                lastError = "Couldn't restore normal sleep. Run this command in Terminal: \(Self.restoreSleepCommand)"
+            }
+            await refreshStatus()
         }
     }
 
-    private func pingDaemon() {
-        let connection = NSXPCConnection(
-            machServiceName: kPixelDancerPowerHelperMachServiceName,
-            options: .privileged
-        )
-        connection.remoteObjectInterface = NSXPCInterface(with: PowerHelperProtocol.self)
-        connection.resume()
-
-        let previousConnection = pingConnection
-        pingConnection = connection
-        previousConnection?.invalidate()
-
-        let proxy = connection.remoteObjectProxyWithErrorHandler { _ in
-            DispatchQueue.main.async {
-                daemonReachable = false
-                daemonProtocolVersion = nil
-            }
-        } as? PowerHelperProtocol
-
-        proxy?.ping { version, _ in
-            DispatchQueue.main.async {
-                daemonReachable = true
-                daemonProtocolVersion = version
+    /// Restores normal sleep first: without the daemon only Terminal can.
+    private func uninstall() {
+        lastError = nil
+        mayReplaceDaemon = false   // the poll must not register the service again
+        Task {
+            if await DaemonClient.restoreNormalSleep() {
+                await unregisterDaemon()
+            } else {
+                confirmsForcedUninstall = true
             }
         }
+    }
+
+    private func uninstallAnyway() {
+        Task {
+            await unregisterDaemon()
+            if lastError == nil {
+                lastError = "If the Mac stays awake with the lid closed, run this command in Terminal: \(Self.restoreSleepCommand)"
+            }
+        }
+    }
+
+    private func unregisterDaemon() async {
+        do {
+            try await daemonService.unregister()
+        } catch {
+            lastError = "Uninstall failed: \(error.localizedDescription)"
+        }
+        await refreshStatus()
     }
 }
 
