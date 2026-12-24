@@ -84,7 +84,7 @@ final class UpdateChecker {
 
     /// Returns true when `installed` is strictly older than `latest` using
     /// numeric segment comparison (`1.0.10` correctly sorts after `1.0.9`).
-    static func isOlder(installed: String, than latest: String) -> Bool {
+    nonisolated static func isOlder(installed: String, than latest: String) -> Bool {
         installed.compare(latest, options: .numeric) == .orderedAscending
     }
 

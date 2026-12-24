@@ -43,5 +43,9 @@ let package = Package(
             name: "PowerHelperDaemonTests",
             dependencies: ["PowerHelperDaemon", "PowerHelperShared"]
         ),
+        .testTarget(
+            name: "PowerHelperAppTests",
+            dependencies: ["PowerHelperApp"]
+        ),
     ]
 )

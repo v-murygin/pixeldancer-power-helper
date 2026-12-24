@@ -4,24 +4,23 @@
 //
 //  Full-loop inline updater. Because the Helper GUI is not sandboxed it can:
 //
-//    1. Download the new DMG via URLSession (already worked in v1.0.5).
+//    1. Download the new DMG via URLSession.
 //    2. Mount it silently with `hdiutil attach -nobrowse`.
-//    3. Verify the new .app's code signature and Team Identifier — must
-//       match the currently running build, otherwise we refuse to install.
-//       This blocks the obvious "wrong-team malicious DMG" attack.
+//    3. Verify the new .app against `CodeRequirement.helperUpdate` (our
+//       bundle identifier, signed with our Developer ID) and refuse a
+//       version that is not newer than this one.
 //    4. Atomically replace `/Applications/PixelDancer Power Helper.app`
 //       (copy to a hidden temp dir next to it, swap, trash the old bundle).
 //    5. Unmount the DMG and relaunch the new app, then quit ourselves.
 //
 //  The daemon (root LaunchDaemon) keeps running with its old binary in
-//  memory; launchd will load the new binary the next time it restarts the
-//  service. For UI-only updates that's fine — the XPC protocol version
-//  doesn't change. Future protocol-breaking changes would need an explicit
-//  daemon re-register here.
+//  memory. The relaunched app notices that and registers the service again,
+//  see `ContentView.replaceStaleDaemon()`.
 //
 
 import AppKit
 import Foundation
+import PowerHelperShared
 
 @MainActor
 @Observable
@@ -39,7 +38,7 @@ final class UpdateInstaller {
         case mountFailed(String)
         case appNotFound
         case signatureInvalid(String)
-        case teamIDMismatch(expected: String, got: String)
+        case notNewer(installed: String, offered: String)
         case replaceFailed(String)
         case relaunchFailed(String)
 
@@ -51,8 +50,8 @@ final class UpdateInstaller {
                 return "Couldn't find PixelDancer Power Helper.app inside the DMG."
             case .signatureInvalid(let detail):
                 return "New build's signature didn't verify. \(detail)"
-            case .teamIDMismatch(let expected, let got):
-                return "Refusing to install: expected Developer ID team '\(expected)', got '\(got)'."
+            case .notNewer(let installed, let offered):
+                return "Refusing to install v\(offered): it is not newer than the installed v\(installed)."
             case .replaceFailed(let detail):
                 return "Couldn't replace the installed app. \(detail)"
             case .relaunchFailed(let detail):
@@ -68,7 +67,7 @@ final class UpdateInstaller {
     /// Where the installed Helper lives. Hardcoded — DMG bundles the .app
     /// at the root and points users at /Applications, so this is also where
     /// the previous version is.
-    nonisolated private static let installedAppPath = "/Applications/PixelDancer Power Helper.app"
+    nonisolated static let installedAppPath = "/Applications/PixelDancer Power Helper.app"
 
     func cancel() {
         task?.cancel()
@@ -82,21 +81,17 @@ final class UpdateInstaller {
         state = .downloading(progress: 0)
 
         let download = URLSession.shared.downloadTask(with: dmgURL) { [weak self] tmp, response, error in
+            // URLSession deletes the file when this handler returns, so it has
+            // to move here and not after the hop to the main actor.
+            let download = Result { try Self.stageDownload(at: tmp, response: response, error: error) }
             Task { @MainActor in
                 guard let self else { return }
-                if let error {
+                switch download {
+                case .success(let dmgURL):
+                    await self.runInstall(dmgURL: dmgURL)
+                case .failure(let error):
                     self.state = .failed("Download failed: \(error.localizedDescription)")
-                    return
                 }
-                guard let tmp else {
-                    self.state = .failed("Download finished without a file.")
-                    return
-                }
-                if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                    self.state = .failed("Server returned HTTP \(http.statusCode).")
-                    return
-                }
-                await self.runInstall(downloadedAt: tmp)
             }
         }
 
@@ -119,25 +114,19 @@ final class UpdateInstaller {
         download.resume()
     }
 
-    private func runInstall(downloadedAt source: URL) async {
-        state = .installing
-
-        // Stage the DMG at a stable temp path before we hand it to detached
-        // work — the URLSession-provided tmp file gets deleted as soon as
-        // the completion handler returns.
-        let dmgURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("PixelDancerPowerHelper-update.dmg")
-        try? FileManager.default.removeItem(at: dmgURL)
-        do {
-            try FileManager.default.moveItem(at: source, to: dmgURL)
-        } catch {
-            do {
-                try FileManager.default.copyItem(at: source, to: dmgURL)
-            } catch let copyError {
-                state = .failed("Couldn't stage DMG: \(copyError.localizedDescription)")
-                return
-            }
+    nonisolated static func stageDownload(at tmp: URL?, response: URLResponse?, error: Error?) throws -> URL {
+        if let error { throw error }
+        guard let tmp, (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw URLError(.badServerResponse)
         }
+        let dmgURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PixelDancerPowerHelper-\(UUID().uuidString).dmg")
+        try FileManager.default.moveItem(at: tmp, to: dmgURL)
+        return dmgURL
+    }
+
+    private func runInstall(dmgURL: URL) async {
+        state = .installing
 
         // Heavy lifting off the main actor so the UI keeps redrawing the
         // "Installing…" indicator.
@@ -151,7 +140,7 @@ final class UpdateInstaller {
 
                 let newAppURL = try Self.findApp(in: mountPoint)
                 try Self.verifyCodeSignature(at: newAppURL)
-                try Self.verifyTeamIDMatch(newAppURL: newAppURL)
+                try Self.verifyIsNewer(newAppURL)
                 try Self.replaceInstalledApp(with: newAppURL)
                 return .success(())
             } catch {
@@ -208,43 +197,28 @@ final class UpdateInstaller {
         throw InstallError.appNotFound
     }
 
-    // MARK: - Code signing checks
+    // MARK: - Update checks
 
-    nonisolated private static func verifyCodeSignature(at appURL: URL) throws {
+    /// The Team ID that `codesign -d` prints is not proof: an ad-hoc signature
+    /// can carry any value. The requirement checks the certificates.
+    nonisolated static func verifyCodeSignature(at appURL: URL) throws {
         let result = try runCommand("/usr/bin/codesign", [
-            "-v", "--deep", "--strict", appURL.path
+            "--verify", "--deep", "--strict", "-R", "=\(CodeRequirement.helperUpdate)", appURL.path
         ])
         if result.status != 0 {
             throw InstallError.signatureInvalid(result.stderr.isEmpty ? "exit \(result.status)" : result.stderr)
         }
     }
 
-    /// Ensures the candidate .app and the currently running .app are signed
-    /// by the same Developer ID team. Without this check a notarised DMG from
-    /// any other developer could overwrite us.
-    nonisolated private static func verifyTeamIDMatch(newAppURL: URL) throws {
-        let expected = try teamID(at: Bundle.main.bundleURL)
-        let got = try teamID(at: newAppURL)
-        if expected != got {
-            throw InstallError.teamIDMismatch(expected: expected, got: got)
+    /// An old release is signed correctly too, so the signature alone would
+    /// let a replaced download bring back fixed bugs.
+    nonisolated private static func verifyIsNewer(_ newAppURL: URL) throws {
+        let key = "CFBundleShortVersionString"
+        let installed = Bundle.main.object(forInfoDictionaryKey: key) as? String ?? "0.0.0"
+        let offered = Bundle(url: newAppURL)?.object(forInfoDictionaryKey: key) as? String ?? "0.0.0"
+        guard UpdateChecker.isOlder(installed: installed, than: offered) else {
+            throw InstallError.notNewer(installed: installed, offered: offered)
         }
-    }
-
-    nonisolated private static func teamID(at url: URL) throws -> String {
-        // codesign writes its info output to stderr.
-        let result = try runCommand("/usr/bin/codesign", ["-dvv", url.path])
-        let combined = result.stdout + "\n" + result.stderr
-        for raw in combined.split(separator: "\n") {
-            let line = String(raw).trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("TeamIdentifier=") {
-                let value = String(line.dropFirst("TeamIdentifier=".count))
-                if value == "not set" {
-                    throw InstallError.signatureInvalid("\(url.lastPathComponent) is not signed with a Team Identifier.")
-                }
-                return value
-            }
-        }
-        throw InstallError.signatureInvalid("No TeamIdentifier in codesign output for \(url.lastPathComponent).")
     }
 
     // MARK: - Install swap
