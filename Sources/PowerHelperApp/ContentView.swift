@@ -192,11 +192,11 @@ struct ContentView: View {
         }
         switch status {
         case .enabled:
-            return String(localized: "Waiting for daemon to come online")
+            return String(localized: "Waiting for the helper to start")
         case .requiresApproval:
             return String(localized: "Approval required")
         case .notFound:
-            return String(localized: "Daemon plist not found")
+            return String(localized: "Part of the helper is missing")
         case .notRegistered:
             return String(localized: "Not installed yet")
         @unknown default:
@@ -212,13 +212,13 @@ struct ContentView: View {
         }
         switch status {
         case .requiresApproval:
-            return String(localized: "Open System Settings → Login Items & Extensions and toggle 'PixelDancer Power Helper Daemon' on.")
+            return String(localized: "In System Settings, open General, Login Items & Extensions and turn on PixelDancer Power Helper Daemon.")
         case .notRegistered:
-            return String(localized: "Click Install to register the daemon with macOS. You'll be asked to approve it once in System Settings.")
+            return String(localized: "Click Install, then approve the helper once in System Settings.")
         case .notFound:
-            return String(localized: "Reinstall the Power Helper — the bundled plist is missing.")
+            return String(localized: "Download Power Helper again and replace this copy.")
         case .enabled:
-            return String(localized: "Daemon registered. If this persists for more than 30 seconds, try Refresh or restart the Mac.")
+            return String(localized: "If this takes longer than 30 seconds, click Refresh or restart your Mac.")
         @unknown default:
             return ""
         }
@@ -290,10 +290,10 @@ struct ContentView: View {
                 .foregroundStyle(.blue)
                 .font(.title3)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Update available — v\(latest)")
+                Text("Version \(latest) is available")
                     .font(.subheadline)
                     .fontWeight(.medium)
-                Text("You're on v\(installed)")
+                Text("You have version \(installed)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -346,7 +346,7 @@ struct ContentView: View {
         case .relaunching:
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                Text("Installed — relaunching")
+                Text("Installed. Reopening…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -390,7 +390,7 @@ struct ContentView: View {
 
     private var footer: some View {
         HStack {
-            Text("After installing, you can quit this app — the helper runs in the background.")
+            Text("After installing, you can quit this app. The helper runs in the background.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             Spacer()
